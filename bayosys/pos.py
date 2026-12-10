@@ -406,18 +406,23 @@ def registrar_gasto(batch_id: int, tipo: str,
 
 # ── CORTE DE CAJA ─────────────────────────────────────────────────────────────
 
-def hacer_corte(sesion: SesionPOS, nota: str = "") -> dict:
-    """
-    Calcula y guarda el corte de caja del turno actual.
-    Retorna el dict completo del corte para mostrar en pantalla.
-    """
+def preparar_corte(sesion: SesionPOS) -> dict:
+    """Calcula la vista previa sin guardar un corte."""
     if sesion.ticket and not sesion.ticket.vacio():
         raise ErrorPOS("hay un ticket abierto — cobra o cancela antes de cortar")
+    return calcular_corte(batch_id=sesion.batch_id)
 
-    corte = calcular_corte(batch_id=sesion.batch_id)
-    corte_id = guardar_corte(sesion.batch_id, corte, nota)
-    corte["corte_id"] = corte_id
-    return corte
+
+def confirmar_corte(sesion: SesionPOS, corte: dict, nota: str = "") -> dict:
+    """Guarda una vista previa que el operador ya revisó."""
+    if sesion.ticket and not sesion.ticket.vacio():
+        raise ErrorPOS("hay un ticket abierto — cobra o cancela antes de cortar")
+    return dict(corte, corte_id=guardar_corte(sesion.batch_id, corte, nota))
+
+
+def hacer_corte(sesion: SesionPOS, nota: str = "") -> dict:
+    """Calcula y guarda en modo no interactivo."""
+    return confirmar_corte(sesion, preparar_corte(sesion), nota)
 
 
 # ── CONSULTAS ─────────────────────────────────────────────────────────────────

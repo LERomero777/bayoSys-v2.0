@@ -28,7 +28,9 @@ from registro import menu_registro, registrar_batch
 from cierre import menu_cierre, cargar_cierre
 from analisis import menu_analisis
 from tui import iniciar_tui
-from pos_db import init_db, calcular_corte, guardar_corte
+from pos_db import (
+    init_db, calcular_corte, guardar_corte, corte_pendiente, CorteDesactualizado,
+)
 from guardian import verificar_integridad
 from nuke import factory_reset
 
@@ -170,35 +172,37 @@ def set_batch_activo(batch_id: str | None):
             f.write(str(batch_id))
 
 def hay_corte_pendiente(batch_id: str) -> bool:
-    from pos_db import tiene_corte_guardado
-    corte = calcular_corte(batch_id=batch_id)
-    if corte["n_tickets"] == 0:
-        return False
-    return not tiene_corte_guardado(batch_id)
+    return corte_pendiente(batch_id)
 
-def hacer_corte_entre_batches(batch_id: str):
-    imprimir()
-    imprimir(titulo_txt(f"corte de caja — batch #{batch_id}"))
-    corte = calcular_corte(batch_id=batch_id)
-    imprimir(dato_txt("tickets del turno", f"{corte['n_tickets']}"))
-    imprimir(dato_txt("ventas efectivo",   f"${corte['ventas_efectivo']:,.2f}", estilo="ok"))
-    imprimir(dato_txt("ventas transfer",   f"${corte['ventas_transfer']:,.2f}", estilo="ok"))
-    imprimir(dato_txt("ventas tarjeta",    f"${corte['ventas_tarjeta']:,.2f}", estilo="ok"))
-    imprimir(sep_txt("─", 40))
-    imprimir(dato_txt("TOTAL VENTAS",      f"${corte['total_ventas']:,.2f}", estilo="ok"))
-    imprimir(dato_txt("gastos del turno",  f"${corte['total_gastos']:,.2f}", estilo="aviso"))
-    imprimir(sep_txt("─", 40))
-    imprimir(dato_txt("NETO",              f"${corte['neto']:,.2f}", estilo="acento"))
-    imprimir(dato_txt("fondo de caja",     f"${corte['fondo_caja']:,.2f}"))
-    imprimir(dato_txt("A ENTREGAR",        f"${corte['a_entregar']:,.2f}", estilo="ok"))
-    imprimir()
-    if _confirmar("  ¿confirmar corte?"):
-        corte_id = guardar_corte(batch_id, corte)
+
+def hacer_corte_entre_batches(batch_id: str) -> bool:
+    while True:
+        corte = calcular_corte(batch_id=batch_id)
+        imprimir()
+        imprimir(titulo_txt(f"corte de caja — batch #{batch_id}"))
+        imprimir(dato_txt("tickets del turno", f"{corte['n_tickets']}"))
+        imprimir(dato_txt("anulaciones", f"{corte['n_anulados']}"))
+        imprimir(dato_txt("ventas efectivo",   f"${corte['ventas_efectivo']:,.2f}", estilo="ok"))
+        imprimir(dato_txt("ventas transfer",   f"${corte['ventas_transfer']:,.2f}", estilo="ok"))
+        imprimir(dato_txt("ventas tarjeta",    f"${corte['ventas_tarjeta']:,.2f}", estilo="ok"))
+        imprimir(sep_txt("─", 40))
+        imprimir(dato_txt("TOTAL VENTAS",      f"${corte['total_ventas']:,.2f}", estilo="ok"))
+        imprimir(dato_txt("gastos del turno",  f"${corte['total_gastos']:,.2f}", estilo="aviso"))
+        imprimir(sep_txt("─", 40))
+        imprimir(dato_txt("NETO",              f"${corte['neto']:,.2f}", estilo="acento"))
+        imprimir(dato_txt("fondo de caja",     f"${corte['fondo_caja']:,.2f}"))
+        imprimir(dato_txt("A ENTREGAR",        f"${corte['a_entregar']:,.2f}", estilo="ok"))
+        imprimir()
+        if not _confirmar("  ¿confirmar corte?"):
+            imprimir(f"\n{alerta_txt('corte no confirmado — el batch sigue activo')}\n")
+            return False
+        try:
+            corte_id = guardar_corte(batch_id, corte)
+        except CorteDesactualizado as e:
+            imprimir(alerta_txt(str(e)))
+            continue
         imprimir(f"\n{ok_txt(f'corte #{corte_id} guardado')}\n")
         return True
-    else:
-        imprimir(f"\n{alerta_txt('corte no confirmado — las ventas siguen en el sistema')}\n")
-        return False
 
 
 # ── MENÚ DE CONFIGURACIÓN ────────────────────────────────────────────────────
@@ -542,10 +546,11 @@ def flujo_registrar_batch():
     if batch_activo and hay_corte_pendiente(batch_activo):
         imprimir()
         _sep("─")
-        imprimir(alerta_txt(f"hay ventas sin corte del batch #{batch_activo}"))
+        imprimir(alerta_txt(f"hay movimientos de caja sin corte del batch #{batch_activo}"))
         imprimir(f"    debes hacer el corte antes de registrar un nuevo batch")
         _sep("─")
-        hacer_corte_entre_batches(batch_activo)
+        if not hacer_corte_entre_batches(batch_activo):
+            return
         set_batch_activo(None)
 
     batch = registrar_batch()
