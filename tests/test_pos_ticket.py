@@ -112,8 +112,14 @@ class TestPieDelTicket(unittest.TestCase):
         self.assertIn("000042", texto)
 
     def test_nota_fiscal_presente_y_dentro_del_ancho(self):
-        self.assertIn(NOTA_FISCAL, _armar())
-        self.assertLessEqual(len(NOTA_FISCAL), COLS)
+        texto = _armar()
+        lineas = texto.splitlines()
+        inicio = next(i for i, linea in enumerate(lineas)
+                      if linea.strip().startswith("ESTE TICKET"))
+        aviso = lineas[inicio:inicio + 2]
+        self.assertEqual(" ".join(linea.strip() for linea in aviso), NOTA_FISCAL)
+        for linea in aviso:
+            self.assertLessEqual(len(linea), COLS)
 
     def test_qr_apagado_por_default(self):
         self.assertNotIn("[QR]", _armar())

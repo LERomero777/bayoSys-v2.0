@@ -32,14 +32,14 @@ from typing import Optional
 from pos import (
     iniciar_pos, agregar_chicharron, agregar_producto,
     agregar_producto_precio_variable, agregar_articulo_libre,
-    cobrar, hacer_corte, registrar_gasto, abrir_cubeta_pos, litrear_pos,
+    cobrar, preparar_corte, confirmar_corte, registrar_gasto, abrir_cubeta_pos, litrear_pos,
     carga_manual_stock, get_estado_inventario, get_resumen_turno, get_pool_lt,
     get_historial_tickets, imprimir_ticket, ErrorPOS, SesionPOS,
     alta_cliente_mayoreo, listar_clientes_mayoreo, capturar_pedido_mayoreo,
     ajustar_pedido_mayoreo, entregar_pedido_mayoreo, cerrar_pedido_mayoreo, get_pedidos_mayoreo_pendientes,
     PRIORIDADES_MAYOREO
 )
-from pos_db import get_ticket_items, anular_ticket, get_menu_pos
+from pos_db import get_ticket_items, anular_ticket, get_menu_pos, CorteDesactualizado
 from config import fecha_hoy, cargar_config
 from models import LT_POR_CUBETA
 from pos_ticket import imprimir_ticket_fisico, abrir_cajon, ErrorImpresora
@@ -1033,50 +1033,59 @@ def flujo_entregar_pedido_mayoreo(stdscr, sesion) -> str:
 # ── PANTALLA CORTE ────────────────────────────────────────────────────────────
 
 def pantalla_corte(stdscr, sesion: SesionPOS) -> str:
-    stdscr.erase()
-    h, w = stdscr.getmaxyx()
-    encabezado(stdscr, "corte de caja", f"batch#{sesion.batch_id}")
-
-    try:
-        corte = hacer_corte(sesion)
-    except ErrorPOS as e:
-        sadd(stdscr, 3, 2, f"! {e}", ALERTA())
-        sadd(stdscr, 5, 2, "[Esc] volver", TEXTO())
-        stdscr.refresh()
-        stdscr.getch()
-        return ""
-
-    y = 2
-    def fila(label, valor, color=None):
-        nonlocal y
-        sadd(stdscr, y, 4, f"{label:<28}", TEXTO())
-        sadd(stdscr, y, 32, valor, color or TEXTO())
-        y += 1
-
-    fila("tickets del turno",   f"{corte['n_tickets']}")
-    y += 1
-    fila("ventas efectivo",     f"${corte['ventas_efectivo']:,.2f}", OK())
-    fila("ventas transferencia", f"${corte['ventas_transfer']:,.2f}", OK())
-    fila("ventas tarjeta",      f"${corte['ventas_tarjeta']:,.2f}",  OK())
-    hline(stdscr, y, 4, 40); y += 1
-    fila("TOTAL VENTAS",        f"${corte['total_ventas']:,.2f}", OK() | curses.A_BOLD)
-    fila("gastos del turno",    f"${corte['total_gastos']:,.2f}", AVISO())
-    hline(stdscr, y, 4, 40); y += 1
-    fila("NETO",                f"${corte['neto']:,.2f}", ACENTO() | curses.A_BOLD)
-    y += 1
-    fila("fondo de caja",       f"${corte['fondo_caja']:,.2f}", TEXTO())
-    fila("A ENTREGAR",          f"${corte['a_entregar']:,.2f}",
-         OK() | curses.A_BOLD if corte['a_entregar'] > 0 else TEXTO())
-
-    pie(stdscr, ("Enter", "confirmar"), ("Esc", "cancelar"))
-    stdscr.refresh()
-
+    aviso = ""
     while True:
-        key = stdscr.getch()
-        if key in (10, 13):
-            return f"corte #{corte['corte_id']} guardado — entregar ${corte['a_entregar']:.2f}"
-        elif key == 27:
+        stdscr.erase()
+        encabezado(stdscr, "corte de caja", f"batch#{sesion.batch_id}")
+        try:
+            corte = preparar_corte(sesion)
+        except ErrorPOS as e:
+            return f"! {e}"
+
+        y = 2
+        def fila(label, valor, color=None):
+            nonlocal y
+            sadd(stdscr, y, 4, f"{label:<28}", TEXTO())
+            sadd(stdscr, y, 32, valor, color or TEXTO())
+            y += 1
+
+        fila("tickets del turno",   f"{corte['n_tickets']}")
+        fila("anulaciones", f"{corte['n_anulados']}")
+        fila("chicharrón vendido", f"{corte['chi_vendido_kg']:.3f} kg")
+        stock = corte["stock_chi_kg"]
+        fila("stock actual de chicharrón", f"{stock:.3f} kg" if stock is not None else "sin captura")
+        y += 1
+        fila("ventas efectivo",     f"${corte['ventas_efectivo']:,.2f}", OK())
+        fila("ventas transferencia", f"${corte['ventas_transfer']:,.2f}", OK())
+        fila("ventas tarjeta",      f"${corte['ventas_tarjeta']:,.2f}",  OK())
+        hline(stdscr, y, 4, 40); y += 1
+        fila("TOTAL VENTAS",        f"${corte['total_ventas']:,.2f}", OK() | curses.A_BOLD)
+        fila("gastos del turno",    f"${corte['total_gastos']:,.2f}", AVISO())
+        hline(stdscr, y, 4, 40); y += 1
+        fila("NETO",                f"${corte['neto']:,.2f}", ACENTO() | curses.A_BOLD)
+        y += 1
+        fila("fondo de caja",       f"${corte['fondo_caja']:,.2f}", TEXTO())
+        fila("A ENTREGAR",          f"${corte['a_entregar']:,.2f}",
+             OK() | curses.A_BOLD if corte['a_entregar'] > 0 else TEXTO())
+
+        if aviso:
+            sadd(stdscr, y + 1, 4, aviso, AVISO())
+        pie(stdscr, ("Enter", "confirmar"), ("Esc", "cancelar"))
+        stdscr.refresh()
+
+        if not _esperar_confirmacion(stdscr):
             return ""
+        try:
+            confirmado = confirmar_corte(sesion, corte)
+        except CorteDesactualizado:
+            aviso = "La caja o el stock cambió. Revisa y confirma de nuevo."
+            continue
+        except ErrorPOS as e:
+            return f"! {e}"
+
+        return (f"corte #{confirmado['corte_id']} guardado "
+                f"— entregar ${confirmado['a_entregar']:.2f}")
+
 
 # ── TICKER DE PEDIDOS DE MAYOREO ──────────────────────────────────────────────
 

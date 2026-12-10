@@ -13,6 +13,8 @@ COLUMNAS NUEVAS (migración automática no-destructiva):
   inventario.orden_menu   — posición tecla 1-9 en el panel
 """
 
+import hashlib
+import json
 import sqlite3
 import os
 from contextlib import contextmanager
@@ -348,6 +350,15 @@ def init_db():
         _migrar_schema(conn)
         _migrar_pedidos_mayoreo(conn)
         _migrar_tickets_redondeo(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        columnas_cortes = _columnas(conn, "cortes")
+        for nombre, tipo in (
+            ("revision_caja", "TEXT"),
+            ("chi_vendido_kg", "REAL"),
+            ("stock_chi_kg", "REAL"),
+        ):
+            if nombre not in columnas_cortes:
+                conn.execute(f"ALTER TABLE cortes ADD COLUMN {nombre} {tipo}")
 
         for sku, desc, stock, unidad, precio, tipo, origen, es_menu, orden, var in SKUs_DEFAULT:
             conn.execute("""
@@ -660,87 +671,156 @@ def get_gastos_batch(batch_id: str) -> list:
 
 # ── CORTES ────────────────────────────────────────────────────────────────────
 
-def calcular_corte(batch_id: str = None, fecha: str = None) -> dict:
-    """
-    Calcula totales para un corte de caja.
-    batch_id → filtra ese batch específico.
-    fecha    → filtra todo el día.
-    ninguno  → usa fecha de hoy.
-    """
-    if fecha is None:
-        fecha = date.today().isoformat()
+class CorteDesactualizado(Exception):
+    """Los datos de la vista previa cambiaron antes de confirmar."""
 
+
+def calcular_corte(batch_id: str = None, fecha: str = None, *,
+                   tardio: bool = False) -> dict:
+    """Prepara la vista previa a partir de una sola instantánea de SQLite."""
     with conectar() as conn:
-        if batch_id is not None:
-            tickets = conn.execute("""
-                SELECT * FROM tickets WHERE batch_id = ? AND anulado = 0
-            """, (batch_id,)).fetchall()
-            gastos = conn.execute(
-                "SELECT * FROM gastos WHERE batch_id = ?", (batch_id,)
-            ).fetchall()
-        else:
-            tickets = conn.execute("""
-                SELECT * FROM tickets WHERE fecha = ? AND anulado = 0
-            """, (fecha,)).fetchall()
-            gastos = conn.execute(
-                "SELECT * FROM gastos WHERE fecha = ?", (fecha,)
-            ).fetchall()
+        conn.execute("BEGIN")
+        return _calcular_corte(conn, batch_id, fecha, tardio)
 
-    v_ef  = sum(t["pago_efectivo"] for t in tickets)
-    v_tr  = sum(t["pago_transfer"] for t in tickets)
-    v_ta  = sum(t["pago_tarjeta"]  for t in tickets)
+
+def _calcular_corte(conn, batch_id, fecha, tardio):
+    hoy = date.today()
+    if batch_id is None:
+        campo, valor = "fecha", fecha or hoy.isoformat()
+        tardio = tardio or valor < hoy.isoformat()
+    else:
+        campo, valor = "batch_id", str(batch_id)
+        prefijo = valor.split("-", 1)[0]
+        tardio = tardio or (
+            len(prefijo) == 8 and prefijo.isdigit() and prefijo < hoy.strftime("%Y%m%d")
+        )
+
+    movimientos = conn.execute(
+        f"""SELECT * FROM tickets WHERE {campo} = ? ORDER BY id""", (valor,)
+    ).fetchall()
+    gastos = conn.execute(
+        f"SELECT * FROM gastos WHERE {campo} = ? ORDER BY id", (valor,)
+    ).fetchall()
+    partidas = conn.execute(
+        f"""SELECT i.* FROM ticket_items AS i JOIN tickets AS t ON i.ticket_id = t.id
+            WHERE t.{campo} = ? AND t.anulado = 0 ORDER BY i.id""", (valor,)
+    ).fetchall()
+    # El folio y el estado de cada movimiento distinguen operaciones que
+    # conservan el total. Imprimir un ticket no modifica la revisión de caja.
+    campos_ticket = (
+        "id", "fecha", "hora", "operador", "pago_efectivo", "pago_transfer",
+        "pago_tarjeta", "total", "cambio", "diferencia_redondeo", "anulado",
+    )
+    campos_gasto = ("id", "fecha", "hora", "tipo", "descripcion", "monto")
+    campos_partida = ("id", "ticket_id", "sku", "descripcion", "cantidad", "precio_unit", "subtotal")
+    datos_revision = [
+        [tuple(fila[campo] for campo in campos) for fila in filas]
+        for filas, campos in (
+            (movimientos, campos_ticket), (gastos, campos_gasto), (partidas, campos_partida),
+        )
+    ]
+    revision = hashlib.sha256(json.dumps(datos_revision, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    tickets = [t for t in movimientos if not t["anulado"]]
+    v_ef = sum(t["pago_efectivo"] - t["cambio"] for t in tickets)
+    v_tr = sum(t["pago_transfer"] for t in tickets)
+    v_ta = sum(t["pago_tarjeta"] for t in tickets)
     total = v_ef + v_tr + v_ta
     g_tot = sum(g["monto"] for g in gastos)
-    neto  = total - g_tot
     fondo = 250.0
-    a_ent = max(0.0, v_ef - g_tot - fondo)
+
+    stock_chi = None
+    if not tardio:
+        sku = conn.execute("SELECT stock FROM inventario WHERE sku = 'CHI'").fetchone()
+        if sku is not None:
+            stock_chi = sku["stock"]
 
     return dict(
-        n_tickets       = len(tickets),
-        ventas_efectivo = round(v_ef,  2),
-        ventas_transfer = round(v_tr,  2),
-        ventas_tarjeta  = round(v_ta,  2),
-        total_ventas    = round(total, 2),
-        total_gastos    = round(g_tot, 2),
-        neto            = round(neto,  2),
-        fondo_caja      = fondo,
-        a_entregar      = round(a_ent, 2),
-        gastos_detalle  = gastos,
-        tickets         = tickets,
+        batch_id=str(batch_id) if batch_id is not None else None,
+        n_tickets=len(tickets),
+        n_anulados=len(movimientos) - len(tickets),
+        ventas_efectivo=round(v_ef, 2),
+        ventas_transfer=round(v_tr, 2),
+        ventas_tarjeta=round(v_ta, 2),
+        total_ventas=round(total, 2),
+        total_gastos=round(g_tot, 2),
+        neto=round(total - g_tot, 2),
+        fondo_caja=fondo,
+        a_entregar=round(max(0.0, v_ef - g_tot - fondo), 2),
+        gastos_detalle=gastos,
+        tickets=tickets,
+        chi_vendido_kg=round(sum(i["cantidad"] for i in partidas if i["sku"] == "CHI"), 3),
+        stock_chi_kg=stock_chi,
+        revision_caja=revision,
+        tardio=tardio,
     )
 
-def guardar_corte(batch_id: str, corte: dict, nota: str = "") -> int:
-    ahora = datetime.now()
+
+def _ultimo_corte(conn, batch_id):
+    return conn.execute(
+        "SELECT id, revision_caja FROM cortes WHERE batch_id = ? ORDER BY id DESC LIMIT 1",
+        (batch_id,),
+    ).fetchone()
+
+
+def corte_pendiente(batch_id: str) -> bool:
+    """Un batch con movimientos requiere un corte de su revisión actual."""
     with conectar() as conn:
+        conn.execute("BEGIN")
+        corte = _calcular_corte(conn, batch_id, None, True)
+        if not (corte["n_tickets"] or corte["n_anulados"] or corte["gastos_detalle"]):
+            return False
+        ultimo = _ultimo_corte(conn, batch_id)
+        return ultimo is None or ultimo["revision_caja"] != corte["revision_caja"]
+
+
+def guardar_corte(batch_id: str, corte: dict, nota: str = "") -> int:
+    """Confirma la vista previa o pide recalcular si cambió durante la espera."""
+    with conectar() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        vigente = _calcular_corte(conn, batch_id, None, corte["tardio"])
+        if any(vigente[clave] != corte[clave] for clave in
+               ("batch_id", "revision_caja", "stock_chi_kg", "tardio")):
+            raise CorteDesactualizado("la caja o el stock cambió; revisa el corte actualizado")
+
+        ultimo = _ultimo_corte(conn, batch_id)
+        if ultimo is not None and ultimo["revision_caja"] == vigente["revision_caja"]:
+            return ultimo["id"]
+
+        ahora = datetime.now()
         cur = conn.execute("""
             INSERT INTO cortes
             (fecha, hora, batch_id,
              ventas_efectivo, ventas_transfer, ventas_tarjeta,
-             total_ventas, total_gastos, neto, fondo_caja, a_entregar, nota)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             total_ventas, total_gastos, neto, fondo_caja, a_entregar, nota,
+             chi_vendido_kg, stock_chi_kg, revision_caja)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            ahora.strftime("%Y-%m-%d"), ahora.strftime("%H:%M"),
-            batch_id,
-            corte["ventas_efectivo"], corte["ventas_transfer"], corte["ventas_tarjeta"],
-            corte["total_ventas"],    corte["total_gastos"],
-            corte["neto"],            corte["fondo_caja"], corte["a_entregar"],
-            nota
+            ahora.strftime("%Y-%m-%d"), ahora.strftime("%H:%M"), batch_id,
+            vigente["ventas_efectivo"], vigente["ventas_transfer"], vigente["ventas_tarjeta"],
+            vigente["total_ventas"], vigente["total_gastos"],
+            vigente["neto"], vigente["fondo_caja"], vigente["a_entregar"], nota,
+            vigente["chi_vendido_kg"], vigente["stock_chi_kg"], vigente["revision_caja"]
         ))
-        conn.commit()
         return cur.lastrowid
 
-def get_cortes(fecha: str = None) -> list:
-    if fecha is None:
-        fecha = date.today().isoformat()
+
+def get_cortes(fecha: str = None, *, batch_id: str = None) -> list:
+    """Consulta por fecha de registro o por batch, incluidos los cortes tardíos."""
+    if batch_id is None:
+        campo, valor = "fecha", fecha or date.today().isoformat()
+    else:
+        campo, valor = "batch_id", batch_id
     with conectar() as conn:
         return conn.execute(
-            "SELECT * FROM cortes WHERE fecha = ? ORDER BY id", (fecha,)
+            f"SELECT * FROM cortes WHERE {campo} = ? ORDER BY id", (valor,)
         ).fetchall()
+
 
 def tiene_corte_guardado(batch_id: str) -> bool:
     """
     Retorna True si ya existe al menos un corte para este batch_id.
-    Usado por guardian.py y hay_corte_pendiente() en main.py.
+    Para comprobar vigencia, usa corte_pendiente().
     """
     with conectar() as conn:
         row = conn.execute(

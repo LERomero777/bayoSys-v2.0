@@ -17,7 +17,7 @@ import os
 from datetime import date, timedelta, datetime
 from config import cargar_batches, fechas_con_registro, fecha_hoy, cargar_config
 from cierre import cargar_cierre
-from pos_db import tiene_corte_guardado, calcular_corte, guardar_corte
+from pos_db import corte_pendiente, calcular_corte, guardar_corte, CorteDesactualizado
 from estilos import (
     esc, esc_negrita, reset, sep_txt, CAJA, imprimir, pedir,
 )
@@ -80,14 +80,8 @@ def dia_tiene_cierre_produccion(fecha: str) -> bool:
 
 
 def dia_tiene_corte_caja(fecha: str) -> bool:
-    """
-    True si todos los batches del día tienen al menos un corte guardado.
-    Un día con 3 batches necesita que los 3 tengan corte.
-    """
-    batches = cargar_batches(fecha)
-    if not batches:
-        return True   # sin batches, no hay caja que cortar
-    return all(tiene_corte_guardado(b.id) for b in batches)
+    """Indica si todos los movimientos del día están cubiertos por cortes vigentes."""
+    return not any(corte_pendiente(b.id) for b in cargar_batches(fecha))
 
 
 def auditar_dias_pendientes() -> list[dict]:
@@ -111,7 +105,7 @@ def auditar_dias_pendientes() -> list[dict]:
             continue
 
         falta_prod  = not dia_tiene_cierre_produccion(fecha)
-        sin_corte   = [b.id for b in batches if not tiene_corte_guardado(b.id)]
+        sin_corte   = [b.id for b in batches if corte_pendiente(b.id)]
         falta_caja  = len(sin_corte) > 0
 
         if falta_prod or falta_caja:
@@ -128,46 +122,44 @@ def auditar_dias_pendientes() -> list[dict]:
 
 # ── RESOLUCIÓN INTERACTIVA ────────────────────────────────────────────────────
 
-def _resolver_corte_caja(fecha: str, batch_ids: list[int]):
-    """
-    Muestra y guarda el corte de caja para cada batch pendiente del día.
-    Flujo no-curses — usa pedir() simple.
-    """
+def _resolver_corte_caja(fecha: str, batch_ids: list[str]):
+    """Muestra y confirma los cortes tardíos que detectó la auditoría."""
     for batch_id in batch_ids:
-        corte = calcular_corte(batch_id=batch_id)
+        while corte_pendiente(batch_id):
+            corte = calcular_corte(batch_id=batch_id, tardio=True)
 
-        if corte["n_tickets"] == 0:
-            _info(f"batch #{batch_id} — sin ventas, corte automático")
-            guardar_corte(batch_id, corte, nota="auto — sin ventas")
-            _ok(f"batch #{batch_id} cortado (vacío)")
-            continue
+            imprimir()
+            _sep("─", color=Y)
+            imprimir(f"  {Y}{B}CORTE DE CAJA — batch #{batch_id}  [{fecha}]{RST}")
+            _sep("─", color=Y)
+            imprimir(f"  {DIM}tickets del turno{RST}  : {corte['n_tickets']}")
+            imprimir(f"  {DIM}anulaciones{RST}       : {corte['n_anulados']}")
+            imprimir(f"  {G}ventas efectivo  {RST}  : ${corte['ventas_efectivo']:,.2f}")
+            imprimir(f"  {G}ventas transfer  {RST}  : ${corte['ventas_transfer']:,.2f}")
+            imprimir(f"  {G}ventas tarjeta   {RST}  : ${corte['ventas_tarjeta']:,.2f}")
+            _sep("─", ancho=44, color=DIM)
+            imprimir(f"  {B}TOTAL VENTAS     {RST}  : {G}${corte['total_ventas']:,.2f}{RST}")
+            imprimir(f"  {Y}gastos del turno {RST}  : ${corte['total_gastos']:,.2f}")
+            _sep("─", ancho=44, color=DIM)
+            imprimir(f"  {B}NETO             {RST}  : {C}${corte['neto']:,.2f}{RST}")
+            imprimir(f"  {DIM}fondo de caja    {RST}  : ${corte['fondo_caja']:,.2f}")
+            imprimir(f"  {B}A ENTREGAR       {RST}  : {G}${corte['a_entregar']:,.2f}{RST}")
+            imprimir()
 
-        imprimir()
-        _sep("─", color=Y)
-        imprimir(f"  {Y}{B}CORTE DE CAJA — batch #{batch_id}  [{fecha}]{RST}")
-        _sep("─", color=Y)
-        imprimir(f"  {DIM}tickets del turno{RST}  : {corte['n_tickets']}")
-        imprimir(f"  {G}ventas efectivo  {RST}  : ${corte['ventas_efectivo']:,.2f}")
-        imprimir(f"  {G}ventas transfer  {RST}  : ${corte['ventas_transfer']:,.2f}")
-        imprimir(f"  {G}ventas tarjeta   {RST}  : ${corte['ventas_tarjeta']:,.2f}")
-        _sep("─", ancho=44, color=DIM)
-        imprimir(f"  {B}TOTAL VENTAS     {RST}  : {G}${corte['total_ventas']:,.2f}{RST}")
-        imprimir(f"  {Y}gastos del turno {RST}  : ${corte['total_gastos']:,.2f}")
-        _sep("─", ancho=44, color=DIM)
-        imprimir(f"  {B}NETO             {RST}  : {C}${corte['neto']:,.2f}{RST}")
-        imprimir(f"  {DIM}fondo de caja    {RST}  : ${corte['fondo_caja']:,.2f}")
-        imprimir(f"  {B}A ENTREGAR       {RST}  : {G}${corte['a_entregar']:,.2f}{RST}")
-        imprimir()
+            resp = pedir(f"  {C}[Enter]{RST} confirmar corte  "
+                         f"{Y}[s]{RST} saltar por ahora : ").strip().lower()
 
-        resp = pedir(f"  {C}[Enter]{RST} confirmar corte  "
-                     f"{Y}[s]{RST} saltar por ahora : ").strip().lower()
-
-        if resp in ("s", "skip"):
-            _warn(f"batch #{batch_id} — corte pospuesto (se pedirá de nuevo mañana)")
-        else:
-            corte_id = guardar_corte(batch_id, corte,
-                                      nota=f"guardian — cierre tardío {fecha}")
+            if resp != "":
+                _warn(f"batch #{batch_id} — corte pospuesto")
+                break
+            try:
+                corte_id = guardar_corte(batch_id, corte,
+                                          nota=f"guardian — cierre tardío {fecha}")
+            except CorteDesactualizado as e:
+                _warn(str(e))
+                continue
             _ok(f"batch #{batch_id} — corte #{corte_id} guardado")
+            break
 
 
 def _resolver_cierre_produccion(fecha: str):

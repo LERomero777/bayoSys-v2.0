@@ -19,6 +19,7 @@ from calcular import (
     calcular_ing_manteca_real, calcular_ing_chi_real
 )
 from models import DENSIDAD_MANTECA, LT_POR_CUBETA
+from pos_db import get_cortes
 from estilos import (
     titulo_txt, sep_txt, ok_txt, alerta_txt, aviso_txt,
     opcion_txt, dato_txt, c, imprimir, pedir, ANCHO_TEXTO,
@@ -99,6 +100,22 @@ def mostrar_dia(fecha: str):
         imprimir(f"  {b.id:<4} {b.hora:<6} {b.proveedor:<8} "
               f"{b.kg_grasa:>6.1f}k {b.kg_chi:>6.1f}k "
               f"{rb.rend_chi_pct:>6.1f}%  {b.temp_entrada}")
+
+    cortes = [corte for batch in batches for corte in get_cortes(batch_id=batch.id)]
+    if cortes:
+        _subtitulo("HISTORIAL DE CORTES DE CAJA")
+        for corte in cortes:
+            _fila(f"corte #{corte['id']} / {corte['batch_id']}",
+                  f"{corte['fecha']} {corte['hora']}")
+            _fila("ventas registradas", f"${corte['total_ventas']:,.2f}")
+            _fila("gastos registrados", f"${corte['total_gastos']:,.2f}")
+            if corte["revision_caja"] is None:
+                imprimir("  Corte anterior sin revisión de movimientos.")
+            else:
+                _fila("chicharrón vendido", f"{corte['chi_vendido_kg']:.3f} kg")
+                stock = corte["stock_chi_kg"]
+                _fila("stock de chicharrón", "sin captura" if stock is None else f"{stock:.3f} kg")
+            imprimir()
 
     # ── costos ───────────────────────────────────────────────────────
     _subtitulo("COSTOS")
