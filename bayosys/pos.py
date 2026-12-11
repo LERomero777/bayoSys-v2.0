@@ -17,7 +17,9 @@ from datetime import datetime
 
 from pos_db import (
     init_db, get_inventario, get_sku, actualizar_stock,
-    actualizar_precio, agregar_sku, abrir_cubeta,
+    actualizar_precio, agregar_sku, abrir_cubeta, litrear_de_pool,
+    cargar_produccion_batch, get_pool_manteca, get_pool_historial,
+    ajustar_pool_manteca,
     crear_ticket, anular_ticket, marcar_impreso,
     get_tickets_dia, get_ticket_items,
     registrar_gasto as db_registrar_gasto,
@@ -26,7 +28,7 @@ from pos_db import (
     resumen_ventas_dia, formatear_ticket, get_movimientos,
     agregar_cliente_mayoreo, get_clientes_mayoreo, get_cliente_mayoreo,
     crear_pedido_mayoreo, editar_pedido_mayoreo, marcar_pedido_entregado,
-    get_pedidos_pendientes, get_pedidos_dia
+    get_pedido_mayoreo, get_pedidos_pendientes, get_pedidos_dia
 )
 from config import cargar_config, fecha_hoy
 
@@ -139,22 +141,51 @@ def validar_cubeta_stock(cantidad: float = 1):
 
 def abrir_cubeta_pos(env_1lt: int, env_05lt: int, nota: str = "") -> dict:
     """
-    Abre una cubeta para litrear.
+    Abre una cubeta sellada para litrear.
     Valida que haya cubetas en bodega.
-    Retorna resumen de la operación.
+    Lo que no se envasa se queda en el pool, no se pierde.
     """
     validar_cubeta_stock()
     if env_1lt == 0 and env_05lt == 0:
         raise ErrorPOS("debes especificar al menos un envase")
 
-    lt_cargados = env_1lt * 1.0 + env_05lt * 0.5
-    abrir_cubeta(env_1lt, env_05lt, nota)
+    try:
+        r = abrir_cubeta(env_1lt, env_05lt, nota)
+    except ValueError as e:
+        raise ErrorPOS(str(e))
 
     return dict(
-        env_1lt    = env_1lt,
-        env_05lt   = env_05lt,
-        lt_cargados= lt_cargados,
-        mensaje    = f"cubeta abierta — {env_1lt}×1lt  {env_05lt}×½lt  ({lt_cargados:.1f}lt al inventario)",
+        env_1lt     = env_1lt,
+        env_05lt    = env_05lt,
+        lt_cargados = r["lt_envasados"],
+        pool_lt     = r["pool_despues"],
+        mensaje     = (f"cubeta abierta — {env_1lt}×1lt  {env_05lt}×½lt  "
+                       f"({r['lt_envasados']:.1f}lt envasados, "
+                       f"{r['pool_despues']:.2f}lt a granel)"),
+    )
+
+
+def litrear_pos(env_1lt: int, env_05lt: int, nota: str = "") -> dict:
+    """
+    Envasa manteca de la cubeta ya abierta, sin romper una sellada.
+    Es la salida del remanente que dejó la producción.
+    """
+    if env_1lt == 0 and env_05lt == 0:
+        raise ErrorPOS("debes especificar al menos un envase")
+
+    try:
+        r = litrear_de_pool(env_1lt, env_05lt, nota)
+    except ValueError as e:
+        raise ErrorPOS(str(e))
+
+    return dict(
+        env_1lt     = env_1lt,
+        env_05lt    = env_05lt,
+        lt_cargados = r["lt_envasados"],
+        pool_lt     = r["pool_despues"],
+        mensaje     = (f"litreado — {env_1lt}×1lt  {env_05lt}×½lt  "
+                       f"({r['lt_envasados']:.1f}lt) · quedan "
+                       f"{r['pool_despues']:.2f}lt a granel"),
     )
 
 
@@ -168,13 +199,52 @@ def carga_manual_stock(sku: str, cantidad: float, nota: str = ""):
     return f"{row['descripcion']}: {signo}{cantidad:.3f} unidades actualizadas/ajustadas"
 
 
-def cargar_cubetas_produccion(n_cubetas: float):
+def cargar_produccion(batch, cfg) -> dict:
     """
-    Registra cubetas producidas en el día — las sube al stock CUB.
-    Se llama desde el cierre de producción.
+    Sube al POS lo que produjo un batch recién registrado:
+    el chicharrón a CHI y la manteca al pool, que emite cubetas completas a CUB.
+
+    Un batch de 30 kg da ~1.15 cubetas: entra 1 al inventario y 0.15 queda
+    flotando para el siguiente. Nunca se sube una cubeta fraccionada — no
+    existe media cubeta que vender.
     """
-    actualizar_stock("CUB", n_cubetas, tipo="carga",
-                     referencia="produccion", nota="cubetas del día")
+    from calcular import calcular_batch
+
+    r = calcular_batch(batch, cfg, n_batches=1)
+    res = cargar_produccion_batch(
+        batch_id   = batch.id,
+        kg_chi     = batch.kg_chi,
+        lt_manteca = r.lt_mant,
+    )
+
+    if res["ya_cargado"]:
+        res["mensaje"] = f"batch {batch.id} ya estaba cargado al inventario"
+    else:
+        partes = [f"{batch.kg_chi:.2f}kg chicharrón"]
+        if res["cubetas_emitidas"] > 0:
+            partes.append(f"{res['cubetas_emitidas']:.0f} cubeta"
+                          f"{'s' if res['cubetas_emitidas'] != 1 else ''}")
+        partes.append(f"{res['pool_despues']:.2f}lt a granel")
+        res["mensaje"] = " · ".join(partes)
+
+    return res
+
+
+def get_pool_lt() -> float:
+    """Litros de manteca a granel — la cubeta fraccionada en curso."""
+    return get_pool_manteca()
+
+
+def get_pool_movimientos(limit: int = 30) -> list:
+    return get_pool_historial(limit)
+
+
+def ajustar_pool(nuevo_saldo: float, nota: str = "") -> dict:
+    """Cuadra el pool contra el conteo físico de bodega."""
+    try:
+        return ajustar_pool_manteca(nuevo_saldo, nota)
+    except ValueError as e:
+        raise ErrorPOS(str(e))
 
 
 # ── FLUJO DE TICKET ───────────────────────────────────────────────────────────
@@ -336,18 +406,23 @@ def registrar_gasto(batch_id: int, tipo: str,
 
 # ── CORTE DE CAJA ─────────────────────────────────────────────────────────────
 
-def hacer_corte(sesion: SesionPOS, nota: str = "") -> dict:
-    """
-    Calcula y guarda el corte de caja del turno actual.
-    Retorna el dict completo del corte para mostrar en pantalla.
-    """
+def preparar_corte(sesion: SesionPOS) -> dict:
+    """Calcula la vista previa sin guardar un corte."""
     if sesion.ticket and not sesion.ticket.vacio():
         raise ErrorPOS("hay un ticket abierto — cobra o cancela antes de cortar")
+    return calcular_corte(batch_id=sesion.batch_id)
 
-    corte = calcular_corte(batch_id=sesion.batch_id)
-    corte_id = guardar_corte(sesion.batch_id, corte, nota)
-    corte["corte_id"] = corte_id
-    return corte
+
+def confirmar_corte(sesion: SesionPOS, corte: dict, nota: str = "") -> dict:
+    """Guarda una vista previa que el operador ya revisó."""
+    if sesion.ticket and not sesion.ticket.vacio():
+        raise ErrorPOS("hay un ticket abierto — cobra o cancela antes de cortar")
+    return dict(corte, corte_id=guardar_corte(sesion.batch_id, corte, nota))
+
+
+def hacer_corte(sesion: SesionPOS, nota: str = "") -> dict:
+    """Calcula y guarda en modo no interactivo."""
+    return confirmar_corte(sesion, preparar_corte(sesion), nota)
 
 
 # ── CONSULTAS ─────────────────────────────────────────────────────────────────
@@ -471,10 +546,51 @@ def ajustar_pedido_mayoreo(pedido_id: int, nuevo_kg: float) -> dict:
                 mensaje=f"pedido #{pedido_id} ajustado a {nuevo_kg:.1f}kg")
 
 
-def entregar_pedido_mayoreo(pedido_id: int) -> dict:
-    marcar_pedido_entregado(pedido_id)
-    return dict(pedido_id=pedido_id, mensaje=f"pedido #{pedido_id} marcado como entregado")
+def entregar_pedido_mayoreo(sesion, pedido_id: int, kg_real: float) -> dict:
+    """
+    Valida el pedido y carga el chicharrón al ticket en curso, al precio
+    pactado con el cliente — NO cobra. El cobro lo hace flujo_cobro() en
+    pos_tui.py, la misma ruta que usa el POS normal, para no duplicar la
+    lógica de pago ni de descuento de stock.
+    """
+    if kg_real <= 0:
+        raise ErrorPOS("Kg debe ser mayor que 0")
+    pedido = get_pedido_mayoreo(pedido_id)
+    if pedido is None:
+        raise ErrorPOS(f"pedido #{pedido_id} no existe")
+    if pedido["entregado"]:
+        raise  ErrorPOS(f"pedido #{pedido_id} ya fue entregado")
 
+    stock_chi = get_sku("CHI")
+    disponible = stock_chi["stock"] if stock_chi else 0.0
+    if disponible < kg_real:
+        raise ErrorPOS(
+            f"stock insuficiente — CHI: {disponible:.2f}kg disponibles, "
+            f"pediste {kg_real:.2f}kg"
+        )
+    if sesion.ticket and not sesion.ticket.vacio():
+        raise ErrorPOS(
+            "hay un ticket abierto en el POS — cóbralo o límpialo antes "
+            "de despachar un pedido de mayoreo"
+        )    
+    if sesion.ticket is None:
+        sesion.nuevo_ticket()
+    agregar_producto_precio_variable(
+        sesion, "CHI", kg_real, pedido["precio_kg_pactado"]
+    )
+    return dict(pedido=pedido, kg_real=kg_real)
+
+def cerrar_pedido_mayoreo(pedido_id: int, kg_real: float, ticket_id: int) -> dict:
+    """
+    Marca el pedido como entregado. Solo se llama DESPUÉS de que el cobro
+    tuvo éxito y hay un ticket_id real — marcar antes produce pedidos
+    fantasma: entregados en el registro, invisibles en la caja.
+    """
+    marcar_pedido_entregado(pedido_id, kg_real, ticket_id, fecha_hoy())
+    return dict(
+        pedido_id=pedido_id, ticket_id=ticket_id,
+        mensaje=f"pedido #{pedido_id} entregado — ticket #{ticket_id}"
+    )
 
 def get_pedidos_mayoreo_pendientes() -> list:
     """Fuente única para el ticker y la pantalla de status — ya vienen

@@ -13,14 +13,22 @@ COLUMNAS NUEVAS (migración automática no-destructiva):
   inventario.orden_menu   — posición tecla 1-9 en el panel
 """
 
+import hashlib
+import json
 import sqlite3
 import os
 from contextlib import contextmanager
 from datetime import date, datetime
 from typing import Optional
 
+from models import LT_POR_CUBETA, LT_POR_ENV_1LT, LT_POR_ENV_05LT
+
 BASE_DIR = os.path.join(os.path.expanduser("~"), "bayosys", "data")
 POS_DB   = os.path.join(BASE_DIR, "pos.db")
+
+# tolerancia de punto flotante al comparar litros — 19.0 lt exactos deben
+# emitir 1 cubeta, no 0 por un error de representación en el decimoquinto decimal
+EPS_LT = 1e-6
 
 
 # ── CONEXIÓN ─────────────────────────────────────────────────────────────────
@@ -177,6 +185,25 @@ CREATE TABLE IF NOT EXISTS pedidos_mayoreo (
     nota                TEXT,
     FOREIGN KEY (cliente_clave) REFERENCES clientes_mayoreo(clave)
 );
+
+-- Pool de manteca a granel — los litros sueltos de la cubeta fraccionada.
+-- Es el ÚNICO lugar donde viven los litros que todavía no son cubeta sellada
+-- (CUB) ni envase litreado (M1LT / M05). Un litro está en exactamente uno de
+-- los tres lados, nunca en dos — esa es la regla que evita el doble conteo.
+--
+-- Ledger append-only: el saldo vigente es lt_saldo del último renglón.
+-- Nunca se hace UPDATE, solo INSERT, para que el histórico sea auditable.
+CREATE TABLE IF NOT EXISTS manteca_pool (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    fecha            TEXT NOT NULL,
+    hora             TEXT NOT NULL,
+    tipo             TEXT NOT NULL,   -- 'produccion'|'apertura'|'litreado'|'ajuste'
+    lt_delta         REAL NOT NULL,   -- litros que entran (+) o salen (-) del pool
+    cubetas_emitidas REAL NOT NULL DEFAULT 0,   -- cubetas selladas que generó el movimiento
+    lt_saldo         REAL NOT NULL,   -- saldo del pool DESPUÉS del movimiento
+    referencia       TEXT,            -- batch#AAAAMMDD-N, apertura_cubeta_..., 'manual'
+    nota             TEXT
+);
 """
 
 # SKUs del negocio — se insertan solo si no existen (INSERT OR IGNORE)
@@ -243,6 +270,74 @@ def _migrar_schema(conn: sqlite3.Connection):
     conn.commit()
 
 
+def _columnas(conn: sqlite3.Connection, tabla: str) -> set:
+    """
+    Nombres de columna de una tabla. SQLite no soporta
+    ADD COLUMN IF NOT EXISTS, así que hay que preguntar antes de cada ALTER
+    o la segunda corrida truena con 'duplicate column name'.
+    """
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({tabla})").fetchall()}
+
+
+def _migrar_pedidos_mayoreo(conn: sqlite3.Connection):
+    """
+    Cierra el agujero del despacho de mayoreo.
+
+    Hasta ahora, entregar un pedido solo prendía el flag 'entregado': apagaba
+    el ticker pero no dejaba rastro de cuándo salió, cuántos kilos salieron de
+    verdad ni qué ticket cobró el dinero.
+
+    Las tres columnas van nullable a propósito. Los pedidos que ya estaban
+    entregados antes de esta migración no tienen esa información y no hay de
+    dónde inventarla: NULL significa "se despachó antes de que existiera el
+    registro", que no es lo mismo que un 0.
+
+    'entregado' se conserva tal cual — sigue siendo el flag que filtra el
+    ticker. No se convierte en 'estado TEXT': cancelados y entregas parciales
+    están fuera de alcance.
+
+    Idempotente. Se puede correr N veces.
+    """
+    existentes = _columnas(conn, "pedidos_mayoreo")
+
+    migraciones = [
+        # OJO: fecha_entrega_real es el evento. La columna vieja 'fecha_entrega'
+        # es la promesa que se le hizo al cliente, editable y a futuro. Para
+        # atribuir una venta a un día se usa esta, nunca aquella.
+        ("fecha_entrega_real", "TEXT"),
+        ("kg_real",            "REAL"),
+        ("ticket_id",          "INTEGER"),
+    ]
+
+    for col, definicion in migraciones:
+        if col not in existentes:
+            conn.execute(f"ALTER TABLE pedidos_mayoreo ADD COLUMN {col} {definicion}")
+
+    conn.commit()
+
+
+def _migrar_tickets_redondeo(conn: sqlite3.Connection):
+    """
+    Guarda cuánto se perdonó (o se cobró de más) al redondear el efectivo.
+
+    Sin esta columna el conteo físico de billetes nunca cuadra contra las
+    ventas del turno: cada ticket redondeado deja unos centavos que aparecen
+    como faltante sin explicación. Con ~100 tickets al día son decenas de
+    pesos diarios de descuadre.
+
+    NOT NULL DEFAULT 0 y no nullable: los tickets viejos se cobraron al
+    centavo exacto, así que su diferencia de redondeo es cero de verdad —
+    no es un dato ausente.
+
+    Idempotente.
+    """
+    if "diferencia_redondeo" not in _columnas(conn, "tickets"):
+        conn.execute(
+            "ALTER TABLE tickets ADD COLUMN diferencia_redondeo REAL NOT NULL DEFAULT 0"
+        )
+    conn.commit()
+
+
 # ── INIT ─────────────────────────────────────────────────────────────────────
 
 def init_db():
@@ -253,6 +348,17 @@ def init_db():
     with conectar() as conn:
         conn.executescript(SCHEMA)
         _migrar_schema(conn)
+        _migrar_pedidos_mayoreo(conn)
+        _migrar_tickets_redondeo(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        columnas_cortes = _columnas(conn, "cortes")
+        for nombre, tipo in (
+            ("revision_caja", "TEXT"),
+            ("chi_vendido_kg", "REAL"),
+            ("stock_chi_kg", "REAL"),
+        ):
+            if nombre not in columnas_cortes:
+                conn.execute(f"ALTER TABLE cortes ADD COLUMN {nombre} {tipo}")
 
         for sku, desc, stock, unidad, precio, tipo, origen, es_menu, orden, var in SKUs_DEFAULT:
             conn.execute("""
@@ -565,87 +671,156 @@ def get_gastos_batch(batch_id: str) -> list:
 
 # ── CORTES ────────────────────────────────────────────────────────────────────
 
-def calcular_corte(batch_id: str = None, fecha: str = None) -> dict:
-    """
-    Calcula totales para un corte de caja.
-    batch_id → filtra ese batch específico.
-    fecha    → filtra todo el día.
-    ninguno  → usa fecha de hoy.
-    """
-    if fecha is None:
-        fecha = date.today().isoformat()
+class CorteDesactualizado(Exception):
+    """Los datos de la vista previa cambiaron antes de confirmar."""
 
+
+def calcular_corte(batch_id: str = None, fecha: str = None, *,
+                   tardio: bool = False) -> dict:
+    """Prepara la vista previa a partir de una sola instantánea de SQLite."""
     with conectar() as conn:
-        if batch_id is not None:
-            tickets = conn.execute("""
-                SELECT * FROM tickets WHERE batch_id = ? AND anulado = 0
-            """, (batch_id,)).fetchall()
-            gastos = conn.execute(
-                "SELECT * FROM gastos WHERE batch_id = ?", (batch_id,)
-            ).fetchall()
-        else:
-            tickets = conn.execute("""
-                SELECT * FROM tickets WHERE fecha = ? AND anulado = 0
-            """, (fecha,)).fetchall()
-            gastos = conn.execute(
-                "SELECT * FROM gastos WHERE fecha = ?", (fecha,)
-            ).fetchall()
+        conn.execute("BEGIN")
+        return _calcular_corte(conn, batch_id, fecha, tardio)
 
-    v_ef  = sum(t["pago_efectivo"] for t in tickets)
-    v_tr  = sum(t["pago_transfer"] for t in tickets)
-    v_ta  = sum(t["pago_tarjeta"]  for t in tickets)
+
+def _calcular_corte(conn, batch_id, fecha, tardio):
+    hoy = date.today()
+    if batch_id is None:
+        campo, valor = "fecha", fecha or hoy.isoformat()
+        tardio = tardio or valor < hoy.isoformat()
+    else:
+        campo, valor = "batch_id", str(batch_id)
+        prefijo = valor.split("-", 1)[0]
+        tardio = tardio or (
+            len(prefijo) == 8 and prefijo.isdigit() and prefijo < hoy.strftime("%Y%m%d")
+        )
+
+    movimientos = conn.execute(
+        f"""SELECT * FROM tickets WHERE {campo} = ? ORDER BY id""", (valor,)
+    ).fetchall()
+    gastos = conn.execute(
+        f"SELECT * FROM gastos WHERE {campo} = ? ORDER BY id", (valor,)
+    ).fetchall()
+    partidas = conn.execute(
+        f"""SELECT i.* FROM ticket_items AS i JOIN tickets AS t ON i.ticket_id = t.id
+            WHERE t.{campo} = ? AND t.anulado = 0 ORDER BY i.id""", (valor,)
+    ).fetchall()
+    # El folio y el estado de cada movimiento distinguen operaciones que
+    # conservan el total. Imprimir un ticket no modifica la revisión de caja.
+    campos_ticket = (
+        "id", "fecha", "hora", "operador", "pago_efectivo", "pago_transfer",
+        "pago_tarjeta", "total", "cambio", "diferencia_redondeo", "anulado",
+    )
+    campos_gasto = ("id", "fecha", "hora", "tipo", "descripcion", "monto")
+    campos_partida = ("id", "ticket_id", "sku", "descripcion", "cantidad", "precio_unit", "subtotal")
+    datos_revision = [
+        [tuple(fila[campo] for campo in campos) for fila in filas]
+        for filas, campos in (
+            (movimientos, campos_ticket), (gastos, campos_gasto), (partidas, campos_partida),
+        )
+    ]
+    revision = hashlib.sha256(json.dumps(datos_revision, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    tickets = [t for t in movimientos if not t["anulado"]]
+    v_ef = sum(t["pago_efectivo"] - t["cambio"] for t in tickets)
+    v_tr = sum(t["pago_transfer"] for t in tickets)
+    v_ta = sum(t["pago_tarjeta"] for t in tickets)
     total = v_ef + v_tr + v_ta
     g_tot = sum(g["monto"] for g in gastos)
-    neto  = total - g_tot
     fondo = 250.0
-    a_ent = max(0.0, v_ef - g_tot - fondo)
+
+    stock_chi = None
+    if not tardio:
+        sku = conn.execute("SELECT stock FROM inventario WHERE sku = 'CHI'").fetchone()
+        if sku is not None:
+            stock_chi = sku["stock"]
 
     return dict(
-        n_tickets       = len(tickets),
-        ventas_efectivo = round(v_ef,  2),
-        ventas_transfer = round(v_tr,  2),
-        ventas_tarjeta  = round(v_ta,  2),
-        total_ventas    = round(total, 2),
-        total_gastos    = round(g_tot, 2),
-        neto            = round(neto,  2),
-        fondo_caja      = fondo,
-        a_entregar      = round(a_ent, 2),
-        gastos_detalle  = gastos,
-        tickets         = tickets,
+        batch_id=str(batch_id) if batch_id is not None else None,
+        n_tickets=len(tickets),
+        n_anulados=len(movimientos) - len(tickets),
+        ventas_efectivo=round(v_ef, 2),
+        ventas_transfer=round(v_tr, 2),
+        ventas_tarjeta=round(v_ta, 2),
+        total_ventas=round(total, 2),
+        total_gastos=round(g_tot, 2),
+        neto=round(total - g_tot, 2),
+        fondo_caja=fondo,
+        a_entregar=round(max(0.0, v_ef - g_tot - fondo), 2),
+        gastos_detalle=gastos,
+        tickets=tickets,
+        chi_vendido_kg=round(sum(i["cantidad"] for i in partidas if i["sku"] == "CHI"), 3),
+        stock_chi_kg=stock_chi,
+        revision_caja=revision,
+        tardio=tardio,
     )
 
-def guardar_corte(batch_id: str, corte: dict, nota: str = "") -> int:
-    ahora = datetime.now()
+
+def _ultimo_corte(conn, batch_id):
+    return conn.execute(
+        "SELECT id, revision_caja FROM cortes WHERE batch_id = ? ORDER BY id DESC LIMIT 1",
+        (batch_id,),
+    ).fetchone()
+
+
+def corte_pendiente(batch_id: str) -> bool:
+    """Un batch con movimientos requiere un corte de su revisión actual."""
     with conectar() as conn:
+        conn.execute("BEGIN")
+        corte = _calcular_corte(conn, batch_id, None, True)
+        if not (corte["n_tickets"] or corte["n_anulados"] or corte["gastos_detalle"]):
+            return False
+        ultimo = _ultimo_corte(conn, batch_id)
+        return ultimo is None or ultimo["revision_caja"] != corte["revision_caja"]
+
+
+def guardar_corte(batch_id: str, corte: dict, nota: str = "") -> int:
+    """Confirma la vista previa o pide recalcular si cambió durante la espera."""
+    with conectar() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        vigente = _calcular_corte(conn, batch_id, None, corte["tardio"])
+        if any(vigente[clave] != corte[clave] for clave in
+               ("batch_id", "revision_caja", "stock_chi_kg", "tardio")):
+            raise CorteDesactualizado("la caja o el stock cambió; revisa el corte actualizado")
+
+        ultimo = _ultimo_corte(conn, batch_id)
+        if ultimo is not None and ultimo["revision_caja"] == vigente["revision_caja"]:
+            return ultimo["id"]
+
+        ahora = datetime.now()
         cur = conn.execute("""
             INSERT INTO cortes
             (fecha, hora, batch_id,
              ventas_efectivo, ventas_transfer, ventas_tarjeta,
-             total_ventas, total_gastos, neto, fondo_caja, a_entregar, nota)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             total_ventas, total_gastos, neto, fondo_caja, a_entregar, nota,
+             chi_vendido_kg, stock_chi_kg, revision_caja)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            ahora.strftime("%Y-%m-%d"), ahora.strftime("%H:%M"),
-            batch_id,
-            corte["ventas_efectivo"], corte["ventas_transfer"], corte["ventas_tarjeta"],
-            corte["total_ventas"],    corte["total_gastos"],
-            corte["neto"],            corte["fondo_caja"], corte["a_entregar"],
-            nota
+            ahora.strftime("%Y-%m-%d"), ahora.strftime("%H:%M"), batch_id,
+            vigente["ventas_efectivo"], vigente["ventas_transfer"], vigente["ventas_tarjeta"],
+            vigente["total_ventas"], vigente["total_gastos"],
+            vigente["neto"], vigente["fondo_caja"], vigente["a_entregar"], nota,
+            vigente["chi_vendido_kg"], vigente["stock_chi_kg"], vigente["revision_caja"]
         ))
-        conn.commit()
         return cur.lastrowid
 
-def get_cortes(fecha: str = None) -> list:
-    if fecha is None:
-        fecha = date.today().isoformat()
+
+def get_cortes(fecha: str = None, *, batch_id: str = None) -> list:
+    """Consulta por fecha de registro o por batch, incluidos los cortes tardíos."""
+    if batch_id is None:
+        campo, valor = "fecha", fecha or date.today().isoformat()
+    else:
+        campo, valor = "batch_id", batch_id
     with conectar() as conn:
         return conn.execute(
-            "SELECT * FROM cortes WHERE fecha = ? ORDER BY id", (fecha,)
+            f"SELECT * FROM cortes WHERE {campo} = ? ORDER BY id", (valor,)
         ).fetchall()
+
 
 def tiene_corte_guardado(batch_id: str) -> bool:
     """
     Retorna True si ya existe al menos un corte para este batch_id.
-    Usado por guardian.py y hay_corte_pendiente() en main.py.
+    Para comprobar vigencia, usa corte_pendiente().
     """
     with conectar() as conn:
         row = conn.execute(
@@ -655,6 +830,24 @@ def tiene_corte_guardado(batch_id: str) -> bool:
 
 
 # ── RESUMEN VENTAS DÍA ────────────────────────────────────────────────────────
+
+def get_items_vendidos_dia(sku: str, fecha: str = None) -> list:
+    """
+    Líneas de venta de un SKU en el día, ticket por ticket.
+    A diferencia de resumen_ventas_dia() no agrega — conserva el precio real
+    de cada transacción, que en cubetas se negocia venta por venta.
+    """
+    if fecha is None:
+        fecha = date.today().isoformat()
+    with conectar() as conn:
+        return conn.execute("""
+            SELECT ti.ticket_id, ti.cantidad, ti.precio_unit, ti.subtotal, t.hora
+            FROM ticket_items ti
+            JOIN tickets t ON ti.ticket_id = t.id
+            WHERE t.fecha = ? AND t.anulado = 0 AND ti.sku = ?
+            ORDER BY ti.ticket_id
+        """, (fecha, sku)).fetchall()
+
 
 def resumen_ventas_dia(fecha: str = None) -> dict:
     """Agrega ventas del día por SKU. Usado por cierre.py y analisis.py."""
@@ -673,46 +866,218 @@ def resumen_ventas_dia(fecha: str = None) -> dict:
     return {row["sku"]: dict(row) for row in items}
 
 
-# ── APERTURA DE CUBETA ────────────────────────────────────────────────────────
+# ── POOL DE MANTECA A GRANEL ──────────────────────────────────────────────────
+# Modelo físico: la manteca vive en tres lados y en uno solo a la vez.
+#
+#   pool (manteca_pool)  →  litros sueltos = la cubeta fraccionada abierta
+#   CUB  (inventario)    →  cubetas selladas de 19 lt
+#   M1LT / M05           →  envases ya litreados, listos para vender
+#
+# Un batch nunca cuadra a cubeta exacta (26 kg de grasa = 1 cubeta, pero los
+# batches son de 25, 30, 35, 40 kg). Entonces la producción entra al pool y el
+# pool emite SOLO cubetas completas al inventario; la fracción queda flotando
+# para el día siguiente. La emisión ocurre únicamente al cargar producción —
+# abrir una cubeta nunca vuelve a sellar otra.
 
-def abrir_cubeta(env_1lt: int, env_05lt: int, nota: str = ""):
-    """
-    Registra la apertura de una cubeta para litrear.
-    Descuenta 1 CUB → carga env_1lt a M1LT y env_05lt a M05.
-    """
+def _pool_saldo(conn: sqlite3.Connection) -> float:
+    """Saldo vigente del pool = lt_saldo del último renglón del ledger."""
+    row = conn.execute(
+        "SELECT lt_saldo FROM manteca_pool ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return float(row["lt_saldo"]) if row else 0.0
+
+
+def _pool_asentar(conn: sqlite3.Connection, tipo: str, lt_delta: float,
+                  saldo_nuevo: float, referencia: str, nota: str = "",
+                  cubetas_emitidas: float = 0.0):
+    """Escribe un renglón del ledger. Append-only, nunca UPDATE."""
     ahora = datetime.now()
-    fecha = ahora.strftime("%Y-%m-%d")
-    hora  = ahora.strftime("%H:%M")
-    ref   = f"apertura_cubeta_{fecha}_{hora}"
+    conn.execute("""
+        INSERT INTO manteca_pool
+        (fecha, hora, tipo, lt_delta, cubetas_emitidas, lt_saldo, referencia, nota)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (ahora.strftime("%Y-%m-%d"), ahora.strftime("%H:%M"), tipo,
+          round(lt_delta, 4), cubetas_emitidas, round(saldo_nuevo, 4),
+          referencia, nota))
+
+
+def _mov_inv(conn: sqlite3.Connection, sku: str, tipo: str, cantidad: float,
+             referencia: str, nota: str = ""):
+    """Mueve stock de un SKU y deja el rastro en movimientos_inv."""
+    ahora = datetime.now()
+    conn.execute(
+        "UPDATE inventario SET stock = stock + ? WHERE sku = ?", (cantidad, sku)
+    )
+    conn.execute("""
+        INSERT INTO movimientos_inv (fecha, hora, sku, tipo, cantidad, referencia, nota)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (ahora.strftime("%Y-%m-%d"), ahora.strftime("%H:%M"),
+          sku, tipo, cantidad, referencia, nota))
+
+
+def get_pool_manteca() -> float:
+    """Litros de manteca a granel pendientes de envasar o completar cubeta."""
+    with conectar() as conn:
+        return _pool_saldo(conn)
+
+
+def get_pool_historial(limit: int = 30) -> list:
+    """Ledger del pool, más reciente primero."""
+    with conectar() as conn:
+        return conn.execute(
+            "SELECT * FROM manteca_pool ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+
+def cargar_produccion_batch(batch_id: str, kg_chi: float,
+                            lt_manteca: float) -> dict:
+    """
+    Carga al POS la producción de un batch recién registrado, en UNA transacción:
+
+      - kg_chi        → stock CHI
+      - lt_manteca    → pool, que emite al stock CUB las cubetas completas
+                        que alcancen y deja la fracción flotando
+
+    Idempotente: si el batch ya se cargó, no hace nada y lo reporta. Evita que
+    un reintento tras un error a medias duplique el inventario del día.
+    """
+    referencia = f"batch#{batch_id}"
 
     with conectar() as conn:
-        conn.execute("UPDATE inventario SET stock = stock - 1 WHERE sku = 'CUB'")
-        conn.execute("""
-            INSERT INTO movimientos_inv (fecha, hora, sku, tipo, cantidad, referencia, nota)
-            VALUES (?, ?, 'CUB', 'apertura_cubeta', -1, ?, ?)
-        """, (fecha, hora, ref, nota))
-
-        if env_1lt > 0:
-            conn.execute(
-                "UPDATE inventario SET stock = stock + ? WHERE sku = 'M1LT'",
-                (env_1lt,)
+        ya = conn.execute("""
+            SELECT 1 FROM movimientos_inv
+            WHERE referencia = ? AND tipo = 'produccion' LIMIT 1
+        """, (referencia,)).fetchone()
+        if ya:
+            return dict(
+                ya_cargado       = True,
+                kg_chi           = 0.0,
+                lt_ingresados    = 0.0,
+                pool_antes       = _pool_saldo(conn),
+                cubetas_emitidas = 0.0,
+                pool_despues     = _pool_saldo(conn),
             )
-            conn.execute("""
-                INSERT INTO movimientos_inv (fecha, hora, sku, tipo, cantidad, referencia, nota)
-                VALUES (?, ?, 'M1LT', 'apertura_cubeta', ?, ?, ?)
-            """, (fecha, hora, env_1lt, ref, nota))
 
-        if env_05lt > 0:
-            conn.execute(
-                "UPDATE inventario SET stock = stock + ? WHERE sku = 'M05'",
-                (env_05lt,)
-            )
-            conn.execute("""
-                INSERT INTO movimientos_inv (fecha, hora, sku, tipo, cantidad, referencia, nota)
-                VALUES (?, ?, 'M05', 'apertura_cubeta', ?, ?, ?)
-            """, (fecha, hora, env_05lt, ref, nota))
+        if kg_chi > 0:
+            _mov_inv(conn, "CHI", "produccion", kg_chi, referencia,
+                     f"{kg_chi:.3f} kg de batch {batch_id}")
 
+        pool_antes = _pool_saldo(conn)
+        total      = pool_antes + lt_manteca
+
+        # solo cubetas COMPLETAS pasan al inventario; el resto sigue flotando
+        cubetas  = float(int((total + EPS_LT) / LT_POR_CUBETA))
+        remanente = max(0.0, round(total - cubetas * LT_POR_CUBETA, 4))
+
+        if cubetas > 0:
+            _mov_inv(conn, "CUB", "produccion", cubetas, referencia,
+                     f"{cubetas:.0f} cub de {total:.2f} lt acumulados")
+
+        _pool_asentar(conn, "produccion", lt_manteca, remanente, referencia,
+                      nota=f"{lt_manteca:.2f} lt de batch {batch_id}",
+                      cubetas_emitidas=cubetas)
         conn.commit()
+
+    return dict(
+        ya_cargado       = False,
+        kg_chi           = kg_chi,
+        lt_ingresados    = round(lt_manteca, 3),
+        pool_antes       = round(pool_antes, 3),
+        cubetas_emitidas = cubetas,
+        pool_despues     = remanente,
+    )
+
+
+def ajustar_pool_manteca(nuevo_saldo: float, nota: str = "") -> dict:
+    """
+    Fija el pool al conteo físico real (merma, derrame, recuento de bodega).
+    Registra la diferencia como ajuste en el ledger.
+    """
+    if nuevo_saldo < 0:
+        raise ValueError("el pool no puede ser negativo")
+    with conectar() as conn:
+        antes = _pool_saldo(conn)
+        _pool_asentar(conn, "ajuste", nuevo_saldo - antes, nuevo_saldo,
+                      "manual", nota or "ajuste por conteo físico")
+        conn.commit()
+    return dict(antes=round(antes, 3), despues=round(nuevo_saldo, 3),
+                delta=round(nuevo_saldo - antes, 3))
+
+
+# ── APERTURA DE CUBETA Y LITREADO ─────────────────────────────────────────────
+
+def abrir_cubeta(env_1lt: int, env_05lt: int, nota: str = "") -> dict:
+    """
+    Abre una cubeta sellada para litrear: -1 CUB, +19 lt al pool, y de ahí
+    salen los envases que se llenen.
+
+    Los litros que sobran de la cubeta abierta se quedan en el pool en vez de
+    desaparecer — antes, abrir una cubeta y llenar 10 envases de 1lt evaporaba
+    9 litros del sistema.
+    """
+    lt_envasados = env_1lt * LT_POR_ENV_1LT + env_05lt * LT_POR_ENV_05LT
+    ahora = datetime.now()
+    ref   = f"apertura_cubeta_{ahora.strftime('%Y-%m-%d_%H:%M')}"
+
+    with conectar() as conn:
+        disponible = _pool_saldo(conn) + LT_POR_CUBETA
+        if lt_envasados > disponible + EPS_LT:
+            raise ValueError(
+                f"no alcanzan los litros — la cubeta más el pool dan "
+                f"{disponible:.2f} lt y pediste envasar {lt_envasados:.2f} lt"
+            )
+
+        _mov_inv(conn, "CUB", "apertura_cubeta", -1, ref, nota)
+        saldo = round(_pool_saldo(conn) + LT_POR_CUBETA, 4)
+        _pool_asentar(conn, "apertura", LT_POR_CUBETA, saldo, ref,
+                      nota or "cubeta abierta para litrear",
+                      cubetas_emitidas=-1)
+
+        saldo = _pool_a_envases(conn, env_1lt, env_05lt, saldo, ref, nota)
+        conn.commit()
+
+    return dict(env_1lt=env_1lt, env_05lt=env_05lt,
+                lt_envasados=round(lt_envasados, 3), pool_despues=saldo)
+
+
+def litrear_de_pool(env_1lt: int, env_05lt: int, nota: str = "") -> dict:
+    """
+    Llena envases con la manteca de la cubeta ya abierta, sin romper una nueva.
+    Es lo que le da salida al remanente que dejó la producción.
+    """
+    lt_envasados = env_1lt * LT_POR_ENV_1LT + env_05lt * LT_POR_ENV_05LT
+
+    with conectar() as conn:
+        saldo = _pool_saldo(conn)
+        if lt_envasados > saldo + EPS_LT:
+            raise ValueError(
+                f"el pool solo tiene {saldo:.2f} lt y pediste envasar "
+                f"{lt_envasados:.2f} lt — abre una cubeta primero"
+            )
+        ref   = f"litreado_{datetime.now().strftime('%Y-%m-%d_%H:%M')}"
+        saldo = _pool_a_envases(conn, env_1lt, env_05lt, saldo, ref, nota)
+        conn.commit()
+
+    return dict(env_1lt=env_1lt, env_05lt=env_05lt,
+                lt_envasados=round(lt_envasados, 3), pool_despues=saldo)
+
+
+def _pool_a_envases(conn: sqlite3.Connection, env_1lt: int, env_05lt: int,
+                    saldo: float, referencia: str, nota: str) -> float:
+    """Convierte litros del pool en envases M1LT/M05. Devuelve el saldo nuevo."""
+    lt_envasados = env_1lt * LT_POR_ENV_1LT + env_05lt * LT_POR_ENV_05LT
+    if lt_envasados <= 0:
+        return saldo
+
+    if env_1lt > 0:
+        _mov_inv(conn, "M1LT", "apertura_cubeta", env_1lt, referencia, nota)
+    if env_05lt > 0:
+        _mov_inv(conn, "M05", "apertura_cubeta", env_05lt, referencia, nota)
+
+    saldo = max(0.0, round(saldo - lt_envasados, 4))
+    _pool_asentar(conn, "litreado", -lt_envasados, saldo, referencia,
+                  nota or f"{env_1lt}×1lt  {env_05lt}×½lt")
+    return saldo
 
 
 # ── FORMATO TICKET DE TEXTO ───────────────────────────────────────────────────
@@ -854,11 +1219,38 @@ def editar_pedido_mayoreo(pedido_id: int, kg: float = None,
         conn.execute(f"UPDATE pedidos_mayoreo SET {sets} WHERE id = ?", vals)
         conn.commit()
 
-def marcar_pedido_entregado(pedido_id: int):
+def get_pedido_mayoreo(pedido_id: int):
+    """
+    Un pedido individual con el nombre del cliente resuelto.
+    Retorna None si no existe. Solo lectura.
+    """
     with conectar() as conn:
-        conn.execute(
-            "UPDATE pedidos_mayoreo SET entregado = 1 WHERE id = ?", (pedido_id,)
-        )
+        return conn.execute("""
+            SELECT p.*, c.nombre as cliente_nombre
+            FROM pedidos_mayoreo p
+            JOIN clientes_mayoreo c ON p.cliente_clave = c.clave
+            WHERE p.id = ?
+        """, (pedido_id,)).fetchone()
+
+def marcar_pedido_entregado(pedido_id: int, kg_real: float,
+                            ticket_id: int, fecha_entrega_real: str):
+    """
+    Cierra el pedido: lo saca del ticker y deja el rastro del despacho —
+    kilos reales sobre la báscula, ticket que cobró y día en que salió.
+
+    SQL puro y sin validaciones a propósito. Que el pedido exista, que siga
+    pendiente y que los kilos sean plausibles se verifica en pos.py, antes
+    de cobrar. Aquí ya se cobró: esto solo escribe.
+    """
+    with conectar() as conn:
+        conn.execute("""
+            UPDATE pedidos_mayoreo
+            SET entregado          = 1,
+                kg_real            = ?,
+                ticket_id          = ?,
+                fecha_entrega_real = ?
+            WHERE id = ?
+        """, (kg_real, ticket_id, fecha_entrega_real, pedido_id))
         conn.commit()
 
 def get_pedidos_pendientes() -> list:
